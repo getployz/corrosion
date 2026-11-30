@@ -1840,3 +1840,85 @@ async fn test_schema_change_retries_all_fully_buffered_partials() -> eyre::Resul
 
     Ok(())
 }
+
+/// A Transport whose outgoing QUIC binds `[::1]`, as a Machine binds its own address.
+async fn loopback_v6_transport(ta: &TestAgent) -> eyre::Result<Transport> {
+    let mut gossip = ta.agent.config().gossip.clone();
+    gossip.client_addr = Some("[::1]:0".parse()?);
+    let (rtt_tx, _rtt_rx) = mpsc::channel(1024);
+    Transport::new(&gossip, rtt_tx).await
+}
+
+/// A sync round that picks a peer the node has no route to yet, as a new Server
+/// learns of another new Server through gossip before it can reach it, syncs with
+/// the peers it can reach without waiting out a connect to the one it can't.
+/// Linux answers a connect from `[::1]` to an IPv4 address with no route; macOS refuses it
+/// as invalid instead.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_round_does_not_wait_on_a_peer_with_no_route() -> eyre::Result<()> {
+    _ = tracing_subscriber::fmt::try_init();
+    let (tripwire, tripwire_worker, tripwire_tx) = Tripwire::new_simple();
+    let ta1 = launch_test_agent(
+        |conf| conf.gossip_addr("[::1]:0".parse().unwrap()).build(),
+        tripwire.clone(),
+    )
+    .await?;
+    insert_rows(ta1.agent.clone(), 1, 10).await;
+    let ta2 = launch_test_agent(|conf| conf.build(), tripwire.clone()).await?;
+    let transport = loopback_v6_transport(&ta2).await?;
+
+    let started = Instant::now();
+    let synced = parallel_sync(
+        &ta2.agent,
+        &transport,
+        vec![
+            (ta1.agent.actor_id(), ta1.agent.gossip_addr()),
+            // An IPv4 address as seen from `[::1]` has no route.
+            (ActorId(Uuid::new_v4()), "[::ffff:10.0.0.1]:7570".parse()?),
+        ],
+        generate_sync(&ta2.bookie, ta2.agent.actor_id()).await,
+    )
+    .await?;
+    let elapsed = started.elapsed();
+
+    assert!(synced > 0, "synced nothing from the reachable peer");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "the round waited {elapsed:?}"
+    );
+
+    tripwire_tx.send(()).await.ok();
+    tripwire_worker.await;
+    wait_for_all_pending_handles().await;
+    Ok(())
+}
+
+/// A peer the node can route to but that doesn't answer still gets the whole
+/// connect timeout: it may be slow rather than gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_routable_peer_that_does_not_answer_keeps_the_connect_timeout() -> eyre::Result<()> {
+    _ = tracing_subscriber::fmt::try_init();
+    let (tripwire, tripwire_worker, tripwire_tx) = Tripwire::new_simple();
+    let ta = launch_test_agent(|conf| conf.build(), tripwire.clone()).await?;
+    let transport = loopback_v6_transport(&ta).await?;
+    let silent = std::net::UdpSocket::bind("[::1]:0")?;
+
+    let started = Instant::now();
+    let opened = transport.open_bi(silent.local_addr()?).await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        matches!(opened, Err(crate::transport::TransportError::TimedOut(_))),
+        "{opened:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_secs(5),
+        "gave up after {elapsed:?}"
+    );
+
+    tripwire_tx.send(()).await.ok();
+    tripwire_worker.await;
+    wait_for_all_pending_handles().await;
+    Ok(())
+}

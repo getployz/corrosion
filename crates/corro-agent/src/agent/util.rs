@@ -45,6 +45,7 @@ use corro_types::{
     pubsub::SubsManager,
     schema::{apply_schema, parse_sql},
     sqlite::unnest_param,
+    sync::generate_sync,
     updates::{match_changes, match_changes_from_db_version},
 };
 use foca::Member;
@@ -431,6 +432,14 @@ async fn require_authz(
 /// though, apply buffered/ partial changesets to avoid having to sync
 /// things we should already know about.
 ///
+/// The wait between rounds backs off from `min_sync_backoff` to
+/// `max_sync_backoff`. A round after which this node lacks a different number
+/// of the versions, or sequences of partial versions, it knows of than before, fewer as it catches up or more as
+/// it learns of new ones, is followed by one after `min_sync_backoff` and
+/// leaves the backoff where it was, as is a round with no peer known yet. So a
+/// node that starts among many others keeps syncing while it catches up, and
+/// one stuck on a gap no peer can fill backs off as before.
+///
 /// Actual sync logic is handled by
 /// [`handle_sync`](crate::agent::handlers::handle_sync).
 pub async fn sync_loop(agent: Agent, bookie: Bookie, transport: Transport, mut tripwire: Tripwire) {
@@ -441,6 +450,7 @@ pub async fn sync_loop(agent: Agent, bookie: Bookie, transport: Transport, mut t
         .iter();
     let next_sync_at = tokio::time::sleep(sync_backoff.next().unwrap());
     tokio::pin!(next_sync_at);
+    let mut missing = (0, 0);
 
     loop {
         tokio::select! {
@@ -453,7 +463,7 @@ pub async fn sync_loop(agent: Agent, bookie: Bookie, transport: Transport, mut t
         };
 
         // ignoring here, there is trying and logging going on inside
-        match tokio::time::timeout(
+        let no_peers = match tokio::time::timeout(
             Duration::from_secs(300),
             handlers::handle_sync(&agent, &bookie, &transport),
         )
@@ -468,16 +478,39 @@ pub async fn sync_loop(agent: Agent, bookie: Bookie, transport: Transport, mut t
                 Ok(Err(e)) => {
                     error!("could not sync: {e}");
                     // keep syncing until we successfully sync
+                    false
                 }
                 Err(_e) => {
                     warn!("timed out waiting for sync to complete!");
+                    false
                 }
-                Ok(Ok(_)) => {}
+                Ok(Ok(round)) => round == handlers::SyncRound::NoPeers,
             },
-        }
+        };
+        let was_missing = missing;
+        let state = generate_sync(&bookie, agent.actor_id()).await;
+        missing = (
+            state
+                .need
+                .values()
+                .flatten()
+                .map(|versions| versions.end().0 - versions.start().0 + 1)
+                .sum::<u64>(),
+            state
+                .partial_need
+                .values()
+                .flat_map(|partials| partials.values().flatten())
+                .map(|seqs| seqs.end().0 - seqs.start().0 + 1)
+                .sum::<u64>(),
+        );
+        let wait = if no_peers || (missing != (0, 0) && missing != was_missing) {
+            min_sync_backoff
+        } else {
+            sync_backoff.next().unwrap()
+        };
         next_sync_at
             .as_mut()
-            .reset(tokio::time::Instant::now() + sync_backoff.next().unwrap());
+            .reset(tokio::time::Instant::now() + wait);
     }
 }
 

@@ -1196,6 +1196,15 @@ pub async fn handle_changes(
     }
 }
 
+/// Whether a sync round had a peer to sync with, which decides how soon the next one starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncRound {
+    /// It synced with the peers it chose, or tried to.
+    Attempted,
+    /// No peer is known yet.
+    NoPeers,
+}
+
 /// Start a new sync with multiple other nodes
 ///
 /// Choose members to sync with based on the current RTT and how many
@@ -1205,7 +1214,7 @@ pub async fn handle_sync(
     agent: &Agent,
     bookie: &Bookie,
     transport: &Transport,
-) -> Result<(), SyncClientError> {
+) -> Result<SyncRound, SyncClientError> {
     let sync_state = generate_sync(bookie, agent.actor_id()).await;
 
     let needed_total = sync_state
@@ -1241,7 +1250,7 @@ pub async fn handle_sync(
         };
 
         if candidates.is_empty() {
-            return Ok(());
+            return Ok(SyncRound::NoPeers);
         }
 
         debug!("found {} candidates to synchronize with", candidates.len());
@@ -1276,7 +1285,7 @@ pub async fn handle_sync(
 
     trace!("Sync set: {chosen:?}");
     if chosen.is_empty() {
-        return Ok(());
+        return Ok(SyncRound::NoPeers);
     }
 
     let start = Instant::now();
@@ -1302,7 +1311,7 @@ pub async fn handle_sync(
             n as f64 / elapsed.as_secs_f64()
         );
     }
-    Ok(())
+    Ok(SyncRound::Attempted)
 }
 
 #[cfg(test)]

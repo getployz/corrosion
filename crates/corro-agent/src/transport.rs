@@ -703,10 +703,11 @@ fn datagram_error_kind(e: &SendDatagramError) -> &'static str {
 /// Whether the kernel has a route to `addr` from `endpoint`'s address. Only a missing
 /// route or host is an error; anything else leaves the answer to the connect.
 fn route_to(endpoint: &Endpoint, addr: SocketAddr) -> Result<(), std::io::Error> {
-    let Ok(local) = endpoint.local_addr() else {
+    let Ok(mut local) = endpoint.local_addr() else {
         return Ok(());
     };
-    let Ok(probe) = std::net::UdpSocket::bind(SocketAddr::new(local.ip(), 0)) else {
+    local.set_port(0);
+    let Ok(probe) = std::net::UdpSocket::bind(local) else {
         return Ok(());
     };
     match probe.connect(addr) {

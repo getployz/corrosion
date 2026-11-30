@@ -88,6 +88,11 @@ pub enum TransportError {
         family: &'static str,
         addr: SocketAddr,
     },
+    #[error("{addr} is unreachable: {source}")]
+    Unreachable {
+        addr: SocketAddr,
+        source: std::io::Error,
+    },
 }
 
 impl Transport {
@@ -277,6 +282,19 @@ impl Transport {
         addr.hash(&mut hasher);
         let endpoint_idx = (hasher.finish() % endpoints.len() as u64) as usize;
         let endpoint = endpoints[endpoint_idx].clone();
+
+        // QUIC treats a send the kernel refuses as a lost packet, so a peer with no route
+        // would hold the connect for its whole timeout. Asking the kernel for a route
+        // first fails such a peer at once.
+        if let Err(source) = route_to(&endpoint, addr) {
+            counter!(
+                "corro.transport.connect.errors.v2",
+                "traffic" => traffic.as_str(),
+                "kind" => "unreachable"
+            )
+            .increment(1);
+            return Err(TransportError::Unreachable { addr, source });
+        }
 
         async {
             match tokio::time::timeout(
@@ -679,6 +697,28 @@ fn datagram_error_kind(e: &SendDatagramError) -> &'static str {
         SendDatagramError::Disabled => "disabled",
         SendDatagramError::TooLarge => "too_large",
         SendDatagramError::ConnectionLost(_) => "connection_lost",
+    }
+}
+
+/// Whether the kernel has a route to `addr` from `endpoint`'s address. Only a missing
+/// route or host is an error; anything else leaves the answer to the connect.
+fn route_to(endpoint: &Endpoint, addr: SocketAddr) -> Result<(), std::io::Error> {
+    let Ok(local) = endpoint.local_addr() else {
+        return Ok(());
+    };
+    let Ok(probe) = std::net::UdpSocket::bind(SocketAddr::new(local.ip(), 0)) else {
+        return Ok(());
+    };
+    match probe.connect(addr) {
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::HostUnreachable
+            ) =>
+        {
+            Err(error)
+        }
+        _ => Ok(()),
     }
 }
 

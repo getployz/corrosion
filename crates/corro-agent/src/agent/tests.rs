@@ -1852,6 +1852,9 @@ async fn loopback_v6_transport(ta: &TestAgent) -> eyre::Result<Transport> {
 /// A sync round that picks a peer the node has no route to yet, as a new Server
 /// learns of another new Server through gossip before it can reach it, syncs with
 /// the peers it can reach without waiting out a connect to the one it can't.
+/// Linux answers a connect from `[::1]` to an IPv4 address with no route; macOS refuses it
+/// as invalid instead.
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sync_round_does_not_wait_on_a_peer_with_no_route() -> eyre::Result<()> {
     _ = tracing_subscriber::fmt::try_init();
@@ -1905,7 +1908,10 @@ async fn a_routable_peer_that_does_not_answer_keeps_the_connect_timeout() -> eyr
     let opened = transport.open_bi(silent.local_addr()?).await;
     let elapsed = started.elapsed();
 
-    assert!(opened.is_err());
+    assert!(
+        matches!(opened, Err(crate::transport::TransportError::TimedOut(_))),
+        "{opened:?}"
+    );
     assert!(
         elapsed >= Duration::from_secs(5),
         "gave up after {elapsed:?}"
